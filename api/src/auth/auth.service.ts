@@ -22,6 +22,102 @@ export class AuthService {
         return createHash('sha256').update(token).digest('hex');
     }
 
+    private getAccessTokenExpiresIn() {
+        return (process.env.JWT_ACCESS_EXPIRES_IN || '15m') as any;
+    }
+
+    private getRefreshTokenExpiresIn() {
+        return (process.env.JWT_REFRESH_EXPIRES_IN || '30d') as any;
+    }
+
+    private durationToSeconds(value: string | number): number {
+        if (typeof value === 'number' && Number.isFinite(value)) {
+            return value;
+        }
+
+        const normalized = String(value).trim().toLowerCase();
+
+        if (/^\d+$/.test(normalized)) {
+            return Number(normalized);
+        }
+
+        const match = normalized.match(/^(\d+)([smhd])$/);
+        if (!match) {
+            throw new Error(`Unsupported duration format: ${value}`);
+        }
+
+        const amount = Number(match[1]);
+        const unit = match[2];
+
+        switch (unit) {
+            case 's':
+                return amount;
+            case 'm':
+                return amount * 60;
+            case 'h':
+                return amount * 60 * 60;
+            case 'd':
+                return amount * 60 * 60 * 24;
+            default:
+                throw new Error(`Unsupported duration unit: ${unit}`);
+        }
+    }
+
+    private async getActiveMembershipWithRoles(userId: string, tenantId: string) {
+        return this.prisma.tenantUser.findFirst({
+            where: { userId, tenantId, status: 'ACTIVE' },
+            include: {
+                roles: {
+                    include: {
+                        role: {
+                            include: {
+                                grants: { include: { permission: true } },
+                            },
+                        },
+                    },
+                },
+            },
+        });
+    }
+
+    private extractRolesAndPermissions(membership: any): { roles: string[]; permissions: string[] } {
+        const roles: string[] = membership.roles.map((ur: any) => String(ur.role.name));
+        const permissions: string[] = Array.from(
+            new Set<string>(
+                membership.roles.flatMap((ur: any) =>
+                    ur.role.grants.map((g: any) => String(g.permission.key)),
+                ),
+            ),
+        );
+
+        return { roles, permissions };
+    }
+
+    private async signAccessToken(
+        userId: string,
+        tenantId: string,
+        roles: string[],
+        permissions: string[],
+    ) {
+        return this.jwt.signAsync(
+            { sub: userId, tenantId, roles, permissions } as any,
+            {
+                secret: String(process.env.JWT_ACCESS_SECRET),
+                expiresIn: this.getAccessTokenExpiresIn(),
+            } as any,
+        );
+    }
+
+    private async signRefreshToken(userId: string, tenantId: string) {
+        return this.jwt.signAsync(
+            { sub: userId, tenantId, type: 'refresh' } as any,
+            {
+                secret: String(process.env.JWT_REFRESH_SECRET),
+                expiresIn: this.getRefreshTokenExpiresIn(),
+            } as any,
+        );
+    }
+
     private async storeRefreshToken(
         userId: string,
         tenantId: string,
@@ -29,65 +125,49 @@ export class AuthService {
     ) {
         const hash = this.hashToken(refreshToken);
         const key = `refresh:${userId}:${tenantId}`;
+        const ttlSeconds = this.durationToSeconds(this.getRefreshTokenExpiresIn());
 
-        await this.redis
-            .getClient()
-            .set(key, hash, 'EX', 60 * 60 * 24 * 30); // 30 gün
+        await this.redis.getClient().set(key, hash, 'EX', ttlSeconds);
     }
 
-
-    async register(email: string, password: string, tenantName: string, tenantSlug: string) {
+    async register(email: string, password: string) {
         const existing = await this.prisma.user.findUnique({ where: { email } });
         if (existing) throw new BadRequestException('Email already in use');
 
-        // slug unique
-        const existingSlug = await this.prisma.tenant.findUnique({ where: { slug: tenantSlug } });
-        if (existingSlug) throw new BadRequestException('Tenant slug already in use');
-
         const passwordHash = await this.hashPassword(password);
 
-        // transaction: user + tenant + membership + owner role
-        const result = await this.prisma.$transaction(async (tx) => {
-            const user = await tx.user.create({
-                data: { email, passwordHash },
-            });
-
-            const tenant = await tx.tenant.create({
-                data: { name: tenantName, slug: tenantSlug },
-            });
-
-            const membership = await tx.tenantUser.create({
-                data: {
-                    tenantId: tenant.id,
-                    userId: user.id,
-                    status: 'ACTIVE',
-                },
-            });
-
-            // System role: OWNER
-            const ownerRole = await tx.role.create({
-                data: {
-                    tenantId: tenant.id,
-                    name: 'OWNER',
-                    description: 'Tenant owner',
-                    isSystem: true,
-                },
-            });
-
-            await tx.tenantUserRole.create({
-                data: {
-                    tenantUserId: membership.id,
-                    roleId: ownerRole.id,
-                },
-            });
-
-            return { user, tenant, membership };
+        const user = await this.prisma.user.create({
+            data: { email, passwordHash },
         });
 
         return {
-            userId: result.user.id,
-            tenantId: result.tenant.id,
+            userId: user.id,
         };
+    }
+
+    async isPlatformAdmin(userId: string) {
+        const config = await this.prisma.platformConfig.findUnique({
+            where: { id: 'platform' },
+            select: { superAdminUserId: true },
+        });
+
+        if (config?.superAdminUserId === userId) {
+            return true;
+        }
+
+        const user = await this.prisma.user.findUnique({
+            where: { id: userId },
+            select: { email: true },
+        });
+
+        if (!user) return false;
+
+        const allowedEmails = (process.env.PLATFORM_ADMIN_EMAILS || '')
+            .split(',')
+            .map((email) => email.trim().toLowerCase())
+            .filter(Boolean);
+
+        return allowedEmails.includes(user.email.toLowerCase());
     }
 
     async validateUser(email: string, password: string) {
@@ -100,7 +180,6 @@ export class AuthService {
         return { id: user.id, email: user.email };
     }
 
-    // Login 1: tenant list döndür
     async login(email: string, password: string) {
         const user = await this.validateUser(email, password);
 
@@ -120,47 +199,17 @@ export class AuthService {
         };
     }
 
-    // Login 2: tenant seçilince token üret
     async selectTenant(userId: string, tenantId: string) {
-        const membership = await this.prisma.tenantUser.findFirst({
-            where: { userId, tenantId, status: 'ACTIVE' },
-            include: {
-                roles: {
-                    include: {
-                        role: {
-                            include: {
-                                grants: { include: { permission: true } },
-                            },
-                        },
-                    },
-                },
-            },
-        });
+        const membership = await this.getActiveMembershipWithRoles(userId, tenantId);
 
         if (!membership) throw new UnauthorizedException('No access to tenant');
 
-        const roles = membership.roles.map((ur) => ur.role.name);
-        const permissions = Array.from(
-            new Set(
-                membership.roles.flatMap((ur) =>
-                    ur.role.grants.map((g) => g.permission.key),
-                ),
-            ),
-        );
-
-        const accessToken = await this.jwt.signAsync(
-            { sub: userId, tenantId, roles, permissions } as any,
-            { secret: String(process.env.JWT_ACCESS_SECRET), expiresIn: parseInt(process.env.JWT_ACCESS_EXPIRES_IN || '15m') },
-        );
-
-        const refreshToken = await this.jwt.signAsync(
-            { sub: userId, tenantId, type: 'refresh' } as any,
-            { secret: process.env.JWT_REFRESH_SECRET, expiresIn: parseInt(process.env.JWT_REFRESH_EXPIRES_IN || '30d') },
-        );
+        const { roles, permissions } = this.extractRolesAndPermissions(membership);
+        const accessToken = await this.signAccessToken(userId, tenantId, roles, permissions);
+        const refreshToken = await this.signRefreshToken(userId, tenantId);
 
         await this.storeRefreshToken(userId, tenantId, refreshToken);
 
-        // refresh token’ı bir sonraki adımda Redis/DB’de hash’leyip saklayacağız (revocation için).
         return { accessToken, refreshToken, roles, permissions };
     }
 
@@ -168,6 +217,10 @@ export class AuthService {
         const payload = await this.jwt.verifyAsync(refreshToken, {
             secret: String(process.env.JWT_REFRESH_SECRET),
         });
+
+        if (payload.type !== 'refresh') {
+            throw new UnauthorizedException('Invalid refresh token');
+        }
 
         const key = `refresh:${payload.sub}:${payload.tenantId}`;
         const storedHash = await this.redis.getClient().get(key);
@@ -178,20 +231,16 @@ export class AuthService {
             throw new UnauthorizedException('Invalid refresh token');
         }
 
-        const accessToken = await this.jwt.signAsync(
-            {
-                sub: payload.sub,
-                tenantId: payload.tenantId,
-                roles: payload.roles,
-                permissions: payload.permissions,
-            },
-            {
-                secret: String(process.env.JWT_ACCESS_SECRET),
-                expiresIn: parseInt(process.env.JWT_ACCESS_EXPIRES_IN || '15m'),
-            },
-        );
+        const membership = await this.getActiveMembershipWithRoles(payload.sub, payload.tenantId);
 
-        return { accessToken };
+        if (!membership) {
+            throw new UnauthorizedException('No access to tenant');
+        }
+
+        const { roles, permissions } = this.extractRolesAndPermissions(membership);
+        const accessToken = await this.signAccessToken(payload.sub, payload.tenantId, roles, permissions);
+
+        return { accessToken, roles, permissions };
     }
 
     async logout(userId: string, tenantId: string) {
@@ -212,13 +261,10 @@ export class AuthService {
         return tenant;
     }
 
-    // Invite user to tenant (create user if doesn't exist, create membership)
     async inviteUserToTenant(tenantId: string, email: string, roleId?: string) {
-        // Check if user exists
         let user = await this.prisma.user.findUnique({ where: { email } });
 
         if (!user) {
-            // Create user with temporary password (user will need to reset)
             const tempPassword = Math.random().toString(36).slice(-12) + Math.random().toString(36).slice(-12);
             const passwordHash = await this.hashPassword(tempPassword);
             user = await this.prisma.user.create({
@@ -226,7 +272,6 @@ export class AuthService {
             });
         }
 
-        // Check if membership already exists
         const existingMembership = await this.prisma.tenantUser.findFirst({
             where: { userId: user.id, tenantId },
         });
@@ -235,7 +280,6 @@ export class AuthService {
             throw new BadRequestException('User is already a member of this tenant');
         }
 
-        // Create membership
         const membership = await this.prisma.tenantUser.create({
             data: {
                 tenantId,
@@ -244,7 +288,6 @@ export class AuthService {
             },
         });
 
-        // Assign role if provided
         if (roleId) {
             const role = await this.prisma.role.findUnique({
                 where: { id: roleId },
@@ -270,7 +313,6 @@ export class AuthService {
         };
     }
 
-    // List tenant users
     async listTenantUsers(tenantId: string) {
         const memberships = await this.prisma.tenantUser.findMany({
             where: { tenantId },
@@ -313,7 +355,6 @@ export class AuthService {
         }));
     }
 
-    // Get user's pending invitations
     async getUserInvitations(userId: string) {
         const memberships = await this.prisma.tenantUser.findMany({
             where: {
@@ -357,7 +398,6 @@ export class AuthService {
         }));
     }
 
-    // Accept invitation
     async acceptInvitation(userId: string, membershipId: string) {
         const membership = await this.prisma.tenantUser.findUnique({
             where: { id: membershipId },
@@ -380,7 +420,6 @@ export class AuthService {
         };
     }
 
-    // Decline invitation
     async declineInvitation(userId: string, membershipId: string) {
         const membership = await this.prisma.tenantUser.findUnique({
             where: { id: membershipId },
